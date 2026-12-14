@@ -3481,6 +3481,224 @@ function Install-NetFramework35 {
     }
 }
 
+function Get-UserFolderCopySources {
+    # Downloads hat keinen Eintrag in [Environment+SpecialFolder]. Der Pfad wird
+    # deshalb ueber die Known-Folder-GUID gelesen, damit auch umgeleitete Ordner
+    # (z. B. auf D:\ oder OneDrive) korrekt gefunden werden.
+    $downloadsPath = $null
+    try {
+        $shellFolders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+        $rawDownloads = $shellFolders.'{374DE290-123F-4565-9164-39C4925E467B}'
+        if (-not [string]::IsNullOrWhiteSpace($rawDownloads)) {
+            $downloadsPath = [Environment]::ExpandEnvironmentVariables($rawDownloads)
+        }
+    }
+    catch {}
+    if ([string]::IsNullOrWhiteSpace($downloadsPath)) {
+        $downloadsPath = Join-Path $env:USERPROFILE 'Downloads'
+    }
+
+    @(
+        [pscustomobject]@{ Key = "1"; Name = "Downloads"; Path = $downloadsPath }
+        [pscustomobject]@{ Key = "2"; Name = "Dokumente"; Path = [Environment]::GetFolderPath('MyDocuments') }
+        [pscustomobject]@{ Key = "3"; Name = "Desktop"; Path = [Environment]::GetFolderPath('Desktop') }
+    )
+}
+
+function Test-PathIsWithin {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Parent
+    )
+
+    $normalizedPath = [IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
+    $normalizedParent = [IO.Path]::GetFullPath($Parent).TrimEnd('\') + '\'
+    return $normalizedPath.StartsWith($normalizedParent, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Select-UserFolderCopyTarget {
+    $usbDrives = @(Get-RemovableConfigDrives)
+
+    Write-Host ""
+    Write-Section -Title "KOPIERZIEL"
+    if ($usbDrives.Count -gt 0) {
+        for ($index = 0; $index -lt $usbDrives.Count; $index++) {
+            $drive = $usbDrives[$index]
+            $label = if ($drive.VolumeName) { $drive.VolumeName } else { "USB-Laufwerk" }
+            Write-MenuItem -Key ([string]($index + 1)) -Label "$($drive.DeviceID)  $label" -Hint "Ziel: $($drive.DeviceID)\Benutzerdaten\$env:USERNAME"
+        }
+    }
+    else {
+        Write-Status -Type Info -Message "Es wurde kein Wechseldatentraeger automatisch erkannt."
+    }
+    Write-MenuItem -Key "M" -Label "Zielordner manuell eingeben" -Hint "lokaler Pfad, Laufwerk oder \\Server\Freigabe"
+    Write-MenuItem -Key "0" -Label "Abbrechen"
+
+    do {
+        $choice = (Read-Host "  Kopierziel").Trim()
+        if ($choice -eq "0") { return $null }
+
+        $number = 0
+        if ([int]::TryParse($choice, [ref]$number) -and $number -ge 1 -and $number -le $usbDrives.Count) {
+            return (Join-Path (Join-Path ($usbDrives[$number - 1].DeviceID + '\') 'Benutzerdaten') $env:USERNAME)
+        }
+        if ($choice -match '^(?i:m|manuell)$') {
+            $directory = (Read-RequiredValue -Prompt "Zielordner, z. B. E:\Sicherung oder \\Server\Freigabe\Benutzer").Trim('"').Trim()
+            # Relative Eingaben auf den aktuellen PowerShell-Pfad beziehen.
+            $directory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($directory)
+            if ($directory.Length -gt 3) { $directory = $directory.TrimEnd('\') }
+            return $directory
+        }
+        Write-Status -Type Warning -Message "Bitte ein Laufwerk, M oder 0 waehlen."
+    } while ($true)
+}
+
+function Copy-UserFoldersWithRobocopy {
+    if (-not (Get-Command robocopy.exe -ErrorAction SilentlyContinue)) {
+        throw "robocopy.exe wurde nicht gefunden."
+    }
+
+    # 1. Ordner auswaehlen
+    $sources = @(Get-UserFolderCopySources)
+    Write-Section -Title "QUELLORDNER"
+    foreach ($source in $sources) {
+        Write-MenuItem -Key $source.Key -Label $source.Name -Hint $source.Path
+    }
+
+    $selectedSources = $null
+    do {
+        Write-Host ""
+        $rawSelection = (Read-Host "  Ordner (z. B. 1,3 oder alle; 0 = Abbrechen) [alle]").Trim().ToLowerInvariant()
+        if ($rawSelection -eq "0") {
+            Write-Status -Type Info -Message "Kopiervorgang abgebrochen."
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($rawSelection) -or $rawSelection -match '^(a|all|alle)$') {
+            $selectedSources = $sources
+            break
+        }
+
+        $values = @($rawSelection -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        $invalidValues = @($values | Where-Object { @($sources.Key) -notcontains $_ })
+        if ($values.Count -gt 0 -and $invalidValues.Count -eq 0) {
+            $selectedSources = @($sources | Where-Object { $values -contains $_.Key })
+            break
+        }
+        Write-Status -Type Warning -Message "Ungueltige Auswahl. Erlaubt: 1, 2, 3, alle oder 0."
+    } while ($true)
+
+    # 2. Ziel auswaehlen
+    $targetRoot = Select-UserFolderCopyTarget
+    if ([string]::IsNullOrWhiteSpace($targetRoot)) {
+        Write-Status -Type Info -Message "Kopiervorgang abgebrochen."
+        return
+    }
+
+    # 3. Threads abfragen
+    $cpuCount = [Environment]::ProcessorCount
+    Write-Host ""
+    Write-Section -Title "ROBOCOPY-THREADS"
+    Write-Status -Type Info -Message "Logische Prozessoren auf diesem PC: $cpuCount"
+    Write-Status -Type Info -Message "Richtwerte: USB-Stick/HDD 4-8, SSD/NVMe 16-32, Netzwerkfreigabe 8-16 (Robocopy-Standard: 8)"
+    $threadCount = Read-Integer -Prompt "Anzahl Threads (1-128)" -Default 8 -Minimum 1 -Maximum 128
+
+    # 4. Zusammenfassung und Bestaetigung
+    Write-Host ""
+    Write-Section -Title "ZUSAMMENFASSUNG"
+    $jobs = @()
+    foreach ($source in $selectedSources) {
+        $destination = Join-Path $targetRoot $source.Name
+        if (-not (Test-Path -LiteralPath $source.Path -PathType Container)) {
+            Write-Status -Type Skip -Message "$($source.Name): Quellordner '$($source.Path)' existiert nicht."
+            continue
+        }
+        if ((Test-PathIsWithin -Path $destination -Parent $source.Path) -or (Test-PathIsWithin -Path $source.Path -Parent $destination)) {
+            Write-Status -Type Skip -Message "$($source.Name): Ziel '$destination' ueberschneidet sich mit der Quelle."
+            continue
+        }
+        Write-Status -Type Info -Message "$($source.Name): $($source.Path) -> $destination"
+        if ($source.Path -match '(?i)\\OneDrive') {
+            Write-Status -Type Warning -Message "$($source.Name) liegt in OneDrive. Nur online verfuegbare Dateien werden beim Kopieren heruntergeladen."
+        }
+        $jobs += [pscustomobject]@{ Name = $source.Name; Source = $source.Path; Destination = $destination }
+    }
+    Write-Status -Type Info -Message "Threads: $threadCount"
+
+    if ($jobs.Count -eq 0) {
+        Write-Status -Type Warning -Message "Es gibt nichts zu kopieren."
+        return
+    }
+
+    Write-Host ""
+    $startAnswer = Read-Host "  Kopiervorgang jetzt starten? [J/n]"
+    if (-not [string]::IsNullOrWhiteSpace($startAnswer) -and -not (Test-Yes $startAnswer)) {
+        Write-Status -Type Info -Message "Kopiervorgang abgebrochen."
+        return
+    }
+
+    $logDirectory = Join-Path $targetRoot 'Robocopy-Logs'
+    New-Item -ItemType Directory -Path $logDirectory -Force -ErrorAction Stop | Out-Null
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+    # 5. Kopieren
+    # /E       alle Unterordner inkl. leerer Ordner (kein /MIR: im Ziel wird nichts geloescht)
+    # /COPY:DAT Daten, Attribute und Zeitstempel; /DCOPY:T nur Ordner-Zeitstempel,
+    #          damit Zielordner nicht die System-/Schreibschutz-Attribute erben
+    # /XJ      Junctions (z. B. "Eigene Musik") ueberspringen, verhindert Endlosschleifen
+    # /XF desktop.ini  lokalisierte Ordnernamen nicht mitkopieren
+    $results = @()
+    foreach ($job in $jobs) {
+        Write-Host ""
+        Write-Section -Title "KOPIERE $($job.Name.ToUpperInvariant())"
+        $logPath = Join-Path $logDirectory "Robocopy_$($job.Name)_$timestamp.log"
+        $arguments = @(
+            $job.Source
+            $job.Destination
+            '/E'
+            '/COPY:DAT'
+            '/DCOPY:T'
+            "/MT:$threadCount"
+            '/R:1'
+            '/W:1'
+            '/XJ'
+            '/XF'
+            'desktop.ini'
+            '/NP'
+            '/NDL'
+            '/TEE'
+            "/UNILOG+:$logPath"
+        )
+
+        & robocopy.exe @arguments | Out-Host
+        $exitCode = $LASTEXITCODE
+        $results += [pscustomobject]@{ Name = $job.Name; ExitCode = $exitCode; Log = $logPath }
+    }
+
+    # 6. Ergebnis
+    # Robocopy-Exitcodes: 0 = nichts zu tun, 1-7 = erfolgreich (ggf. mit
+    # Zusatzinfos), ab 8 = mindestens eine Datei konnte nicht kopiert werden.
+    Write-Host ""
+    Write-Section -Title "ERGEBNIS"
+    $failed = $false
+    foreach ($result in $results) {
+        if ($result.ExitCode -eq 0) {
+            Write-Status -Type Skip -Message "$($result.Name): Ziel war bereits aktuell."
+        }
+        elseif ($result.ExitCode -lt 8) {
+            Write-Status -Type Success -Message "$($result.Name): erfolgreich kopiert (Robocopy-Code $($result.ExitCode))."
+        }
+        else {
+            $failed = $true
+            Write-Status -Type Error -Message "$($result.Name): Fehler beim Kopieren (Robocopy-Code $($result.ExitCode)). Log: $($result.Log)"
+        }
+    }
+    Write-Status -Type Info -Message "Logdateien: $logDirectory"
+
+    if ($failed) {
+        throw "Mindestens ein Ordner wurde nicht vollstaendig kopiert."
+    }
+}
+
 function Show-ToggleMenu {
     param(
         [Parameter(Mandatory)][string]$Title,
@@ -3550,6 +3768,7 @@ function Show-MainMenu {
         Write-MenuItem -Key "5" -Label "Energy Center" -Hint "Profile und erweiterte Energieoptionen"
         Write-MenuItem -Key "6" -Label ".NET Framework 3.5 installieren"
         Write-MenuItem -Key "7" -Label "WinGet-Paketliste anzeigen"
+        Write-MenuItem -Key "8" -Label "Benutzerordner kopieren" -Hint "Downloads, Dokumente, Desktop per Robocopy"
         Write-MenuItem -Key "A" -Label "Alles ausfuehren" -Hint "Menuepunkte 1 bis 7 nacheinander"
         Write-MenuItem -Key "C" -Label "Custom-JSON ausfuehren" -Hint "danach vollstaendig ohne Rueckfragen"
         Write-MenuItem -Key "B" -Label "JSON Config Builder" -Hint "Profil lokal oder auf USB erstellen"
@@ -3559,7 +3778,7 @@ function Show-MainMenu {
         Write-Host ""
         Write-Status -Type Info -Message "Mehrfachauswahl mit Komma: z. B. 1,2,4,6"
 
-        $choices = @(Read-MultiMenuChoice -Prompt "Auswahl" -AllowedValues @("0", "1", "2", "3", "4", "5", "6", "7", "c", "b", "e", "u") -AllValues @("1", "2", "3", "4", "5", "6", "7"))
+        $choices = @(Read-MultiMenuChoice -Prompt "Auswahl" -AllowedValues @("0", "1", "2", "3", "4", "5", "6", "7", "8", "c", "b", "e", "u") -AllValues @("1", "2", "3", "4", "5", "6", "7"))
         if ($choices -contains "0") { break }
 
         if ($choices -contains "b") {
@@ -3587,6 +3806,7 @@ function Show-MainMenu {
             "5" = "Energy Center oeffnen"
             "6" = ".NET Framework 3.5 installieren"
             "7" = "WinGet-Paketliste anzeigen"
+            "8" = "Benutzerordner kopieren"
         }
         $selectedLabels = @($choices | ForEach-Object { $actionLabels[$_] })
         Write-Host ""
@@ -3616,6 +3836,9 @@ function Show-MainMenu {
             }
             "7" {
                 Invoke-MenuAction -Title "WINGET-PAKETLISTE" -Action { Show-WingetPackageList } -NoWait
+            }
+            "8" {
+                Invoke-MenuAction -Title "BENUTZERORDNER KOPIEREN (ROBOCOPY)" -Action { Copy-UserFoldersWithRobocopy } -NoWait
             }
         }
 
