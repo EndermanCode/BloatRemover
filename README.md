@@ -51,6 +51,7 @@ Das Hauptmenü stellt folgende Aktionen bereit:
 | `5` | Energy Center öffnen |
 | `6` | .NET Framework 3.5 installieren |
 | `7` | WinGet-Paketliste anzeigen |
+| `8` | Downloads, Dokumente und Desktop per Robocopy an ein Ziel kopieren |
 | `A` | Menüpunkte 1 bis 7 nacheinander ausführen |
 | `B` | JSON-Konfiguration erstellen |
 | `C` | JSON-Konfiguration auswählen und ausführen |
@@ -72,6 +73,22 @@ Folgende Komponenten bleiben bewusst erhalten:
 - HP Support Assistant und die zugehörigen Support-Frameworks
 - Treiber
 - Firmware- und BIOS-Komponenten
+
+### Benutzerordner kopieren (Robocopy)
+
+Menüpunkt `8` kopiert die Ordner Downloads, Dokumente und Desktop des
+Benutzers, unter dem das Skript läuft, mit `robocopy` an ein anderes Ziel.
+Abgefragt werden:
+
+- welche Ordner kopiert werden sollen (einzeln oder alle)
+- das Ziel: ein erkanntes USB-Laufwerk (`<Laufwerk>\Benutzerdaten\<Benutzer>`)
+  oder ein manuell eingegebener Pfad, auch `\\Server\Freigabe`
+- die Anzahl der Robocopy-Threads (`/MT`, 1 bis 128, Standard 8)
+
+Umgeleitete Ordner, etwa auf ein anderes Laufwerk oder in OneDrive, werden
+erkannt. Im Ziel wird nichts gelöscht (kein `/MIR`), Junctions werden
+übersprungen. Pro Ordner wird ein Log unter `<Ziel>\Robocopy-Logs` abgelegt.
+Der Menüpunkt ist bewusst nicht Teil von `A`.
 
 ### Energy Center
 
